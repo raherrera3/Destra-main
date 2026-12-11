@@ -49,12 +49,26 @@ export function createContactRequestSchema(
 			.optional()
 			.default("/"),
 		turnstileToken: z.string().max(2048).optional().default(""),
+		landingId: z.string().trim().max(100).optional().default(""),
+		landingUrl: z.string().trim().max(2000).optional().default(""),
+		utmSource: z.string().trim().max(255).optional().default(""),
+		utmMedium: z.string().trim().max(255).optional().default(""),
+		utmCampaign: z.string().trim().max(255).optional().default(""),
+		utmTerm: z.string().trim().max(255).optional().default(""),
+		utmContent: z.string().trim().max(255).optional().default(""),
+		gclid: z.string().trim().max(255).optional().default(""),
+		gbraid: z.string().trim().max(255).optional().default(""),
+		wbraid: z.string().trim().max(255).optional().default(""),
+		referrer: z.string().trim().max(2000).optional().default(""),
+		idempotencyKey: z.string().trim().max(128).optional().default(""),
 	});
 }
 export const contactAcknowledgmentSchema = z
 	.object({
 		success: z.literal(true),
 		id: z.string().uuid(),
+		crmSynced: z.boolean().optional(),
+		deduplicated: z.boolean().optional(),
 	})
 	.strict();
 export const contactRequestSchema = createContactRequestSchema({

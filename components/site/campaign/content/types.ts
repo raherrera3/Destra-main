@@ -118,6 +118,7 @@ export type Campaign = {
 export type ShellCampaign = {
 	nav: ReadonlyArray<readonly [string, string]>;
 	cta: string;
+	landingId?: string;
 };
 
 /** Identidad tipada: TypeScript avisa si falta un campo o un idioma. */

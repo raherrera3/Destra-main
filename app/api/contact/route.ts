@@ -1,14 +1,20 @@
-import {
-	contactRequestSchema,
-	type NeedValue,
-} from "@/components/site/contactSchema";
+import { contactRequestSchema } from "@/components/site/contactSchema";
 import type { ContactErrorCode } from "@/components/site/siteCopy";
+import {
+	type NormalizedLead,
+	buildCrmPayload,
+	needLabels,
+	normalizeLead,
+	sendToCrm,
+} from "@/lib/crm";
 import { siteUrl } from "@/lib/site";
-import { NextResponse, after } from "next/server";
+import { NextResponse } from "next/server";
 import { z } from "zod";
 
 const windowMs = 10 * 60 * 1000;
 const maxRequests = 5;
+const dedupTtlMs = 10 * 60 * 1000;
+const maxStoreEntries = 10_000;
 const resendAcknowledgment = z.object({ id: z.string().uuid() }).strict();
 type ResendAcknowledgment = z.infer<typeof resendAcknowledgment>;
 const turnstileAcknowledgment = z.object({
@@ -16,18 +22,24 @@ const turnstileAcknowledgment = z.object({
 	hostname: z.string(),
 	action: z.literal("contact"),
 });
-/* El correo lo lee una persona: enviar las claves internas ("fde, private")
- * obliga a traducirlas mentalmente en cada lead. */
-const needLabels: Record<NeedValue, string> = {
-	fde: "Forward Deployed Engineer",
-	solution: "Plataformas y soluciones",
-	architecture: "Arquitectura e infraestructura",
-	private: "IA privada u on-premise",
-	unclear: "Aún no lo tiene claro",
-};
 
 const hostname = new URL(siteUrl).hostname;
 const allowedHostnames = new Set([hostname, hostname.replace(/^www\./, "")]);
+
+type RateState = { count: number; resetAt: number };
+type DedupState = { id: string; crmSynced: boolean; expiresAt: number };
+
+const globalStores = globalThis as typeof globalThis & {
+	__destraContactRateStore?: Map<string, RateState>;
+	__destraContactDedupStore?: Map<string, DedupState>;
+};
+const rateStore =
+	globalStores.__destraContactRateStore ?? new Map<string, RateState>();
+globalStores.__destraContactRateStore = rateStore;
+
+const dedupStore =
+	globalStores.__destraContactDedupStore ?? new Map<string, DedupState>();
+globalStores.__destraContactDedupStore = dedupStore;
 
 function failure(
 	code: ContactErrorCode,
@@ -39,6 +51,7 @@ function failure(
 		{ status, headers: { ...headers, "Cache-Control": "no-store" } },
 	);
 }
+
 function httpsUrl(value: string | undefined) {
 	try {
 		const url = new URL(value?.trim() ?? "");
@@ -49,19 +62,19 @@ function httpsUrl(value: string | undefined) {
 		return null;
 	}
 }
+
 function senderIsValid(value: string) {
 	if (/[\r\n]/.test(value)) return false;
 	const address = value.match(/^[^<>]+<([^<>]+)>$/)?.[1] ?? value;
 	return z.string().email().safeParse(address.trim()).success;
 }
 
-type RateState = { count: number; resetAt: number };
-const globalRateStore = globalThis as typeof globalThis & {
-	__destraContactRateStore?: Map<string, RateState>;
-};
-const rateStore =
-	globalRateStore.__destraContactRateStore ?? new Map<string, RateState>();
-globalRateStore.__destraContactRateStore = rateStore;
+function parseTimeoutMs(value: string | undefined, fallback = 5000): number {
+	const parsed = Number(value?.trim());
+	if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+	return Math.min(15_000, Math.max(1000, Math.round(parsed)));
+}
+
 // ponytail: per-process limit capped at 10k IPs; use a shared store if scaled to multiple replicas.
 function isRateLimited(key: string) {
 	const now = Date.now();
@@ -69,12 +82,92 @@ function isRateLimited(key: string) {
 		if (state.resetAt <= now) rateStore.delete(ip);
 	const current = rateStore.get(key);
 	if (!current) {
-		if (rateStore.size >= 10_000) return true;
+		if (rateStore.size >= maxStoreEntries) return true;
 		rateStore.set(key, { count: 1, resetAt: now + windowMs });
 		return false;
 	}
 	current.count += 1;
 	return current.count > maxRequests;
+}
+
+function pruneDedupStore(now: number) {
+	for (const [key, state] of dedupStore) {
+		if (state.expiresAt <= now) dedupStore.delete(key);
+	}
+}
+
+function findDuplicateSubmission(
+	rawIdempotencyKey: string,
+	email: string,
+	phoneKey: string,
+): DedupState | null {
+	const now = Date.now();
+	pruneDedupStore(now);
+	if (rawIdempotencyKey) {
+		const byIdem = dedupStore.get(`idem:${rawIdempotencyKey}`);
+		if (byIdem && byIdem.expiresAt > now) return byIdem;
+	}
+	const byContact = dedupStore.get(`contact:${email}|${phoneKey}`);
+	if (byContact && byContact.expiresAt > now) return byContact;
+	return null;
+}
+
+function recordSubmission(
+	rawIdempotencyKey: string,
+	email: string,
+	phoneKey: string,
+	state: Omit<DedupState, "expiresAt">,
+) {
+	const now = Date.now();
+	pruneDedupStore(now);
+	if (dedupStore.size >= maxStoreEntries) {
+		const oldestKey = dedupStore.keys().next().value;
+		if (oldestKey) dedupStore.delete(oldestKey);
+	}
+	const entry: DedupState = { ...state, expiresAt: now + dedupTtlMs };
+	if (rawIdempotencyKey) {
+		dedupStore.set(`idem:${rawIdempotencyKey}`, entry);
+	}
+	dedupStore.set(`contact:${email}|${phoneKey}`, entry);
+}
+
+function buildEmailText(
+	lead: NormalizedLead,
+	crmStatusLabel: string,
+	crmWarning: boolean,
+): string {
+	const lines = [
+		...(crmWarning
+			? [
+					"!!! AVISO CRÍTICO: Fallo al sincronizar este lead con el CRM de Spreadit. Revisar e importar manualmente. !!!",
+					"",
+				]
+			: []),
+		`Nombre: ${lead.name}`,
+		`Correo: ${lead.email}`,
+		`Empresa: ${lead.company}`,
+		`Teléfono: ${lead.phone}`,
+		`Necesidades: ${lead.need.map((value) => needLabels[value]).join(", ")}`,
+		`Contexto: ${lead.context}`,
+		"",
+		"--- Atribución y trazabilidad ---",
+		`Landing ID: ${lead.landing_id}`,
+		`Página de origen: ${lead.source}`,
+		`Landing URL inicial: ${lead.landing_url}`,
+		`UTM Source: ${lead.utm_source || "(no definido)"}`,
+		`UTM Medium: ${lead.utm_medium || "(no definido)"}`,
+		`UTM Campaign: ${lead.utm_campaign || "(no definido)"}`,
+		`UTM Term: ${lead.utm_term || "(no definido)"}`,
+		`UTM Content: ${lead.utm_content || "(no definido)"}`,
+		`GCLID: ${lead.gclid || "(no definido)"}`,
+		`GBRAID: ${lead.gbraid || "(no definido)"}`,
+		`WBRAID: ${lead.wbraid || "(no definido)"}`,
+		`Referrer: ${lead.referrer || "(directo / vacío)"}`,
+		`Idempotency Key: ${lead.idempotency_key}`,
+		`Fecha (UTC): ${lead.submitted_at}`,
+		`Estado CRM: ${crmStatusLabel}`,
+	];
+	return lines.join("\n");
 }
 
 export async function POST(request: Request) {
@@ -164,26 +257,63 @@ export async function POST(request: Request) {
 		return failure("verification_unavailable", 502);
 	}
 
-	const lead = {
-		name: values.name,
-		email: values.email,
-		company: values.company,
-		phone: values.phone,
-		need: values.need,
-		context: values.context,
-		submittedAt: new Date().toISOString(),
-		source: new URL(values.source, siteUrl).toString(),
-	};
-	const text = [
-		`Nombre: ${lead.name}`,
-		`Correo: ${lead.email}`,
-		`Empresa: ${lead.company}`,
-		`Teléfono: ${lead.phone}`,
-		`Necesidades: ${lead.need.map((value) => needLabels[value]).join(", ")}`,
-		`Contexto: ${lead.context}`,
-		`Fecha (UTC): ${lead.submittedAt}`,
-		`Página de origen: ${lead.source}`,
-	].join("\n");
+	const lead = normalizeLead(values);
+	const rawIdempotencyKey = values.idempotencyKey.trim();
+	const duplicate = findDuplicateSubmission(
+		rawIdempotencyKey,
+		lead.email,
+		lead.phoneKey,
+	);
+	if (duplicate) {
+		return NextResponse.json(
+			{
+				success: true,
+				id: duplicate.id,
+				crmSynced: duplicate.crmSynced,
+				deduplicated: true,
+			},
+			{ headers: { "Cache-Control": "no-store" } },
+		);
+	}
+
+	const crmUrl = httpsUrl(process.env.CRM_WEBHOOK_URL);
+	if (!crmUrl && process.env.CRM_WEBHOOK_URL) {
+		console.error(
+			"Optional contact CRM URL must use HTTPS without credentials",
+		);
+	}
+
+	const crmPayload = buildCrmPayload(lead);
+	let crmSynced = false;
+	let crmFailed = false;
+
+	if (crmUrl) {
+		const timeoutMs = parseTimeoutMs(process.env.CRM_TIMEOUT_MS, 5000);
+		const crmResult = await sendToCrm(crmUrl, crmPayload, timeoutMs);
+		if (crmResult.ok) {
+			crmSynced = true;
+		} else {
+			crmFailed = true;
+			console.error(
+				JSON.stringify({
+					level: "critical",
+					event: "crm_delivery_failed",
+					reason: crmResult.reason,
+					status: crmResult.status ?? null,
+					payload: crmPayload,
+				}),
+			);
+		}
+	}
+
+	const crmStatusLabel = crmUrl
+		? crmSynced
+			? "Sincronizado"
+			: "FALLO DE SINCRONIZACIÓN — REVISAR MANUALMENTE"
+		: "No configurado";
+	const subjectPrefix = crmFailed ? "[REVISAR CRM] " : "";
+	const text = buildEmailText(lead, crmStatusLabel, crmFailed);
+
 	let acknowledgment: ResendAcknowledgment;
 	try {
 		const response = await fetch("https://api.resend.com/emails", {
@@ -196,7 +326,7 @@ export async function POST(request: Request) {
 				from,
 				to: [to],
 				reply_to: lead.email,
-				subject: `Estudio sin compromiso — ${lead.company.replace(/[\r\n]+/g, " ")} — ${lead.need.map((value) => needLabels[value]).join(", ")}`,
+				subject: `${subjectPrefix}Estudio sin compromiso — ${lead.company.replace(/[\r\n]+/g, " ")} — ${lead.need.map((value) => needLabels[value]).join(", ")}`,
 				text,
 			}),
 			signal: AbortSignal.timeout(12_000),
@@ -205,45 +335,24 @@ export async function POST(request: Request) {
 		});
 		if (!response.ok) {
 			console.error("Contact email provider HTTP error", response.status);
-			return failure("delivery_failed", 502);
+			return failure("delivery_failed", crmFailed ? 500 : 502);
 		}
 		const result = resendAcknowledgment.safeParse(await response.json());
-		if (!result.success) return failure("delivery_failed", 502);
+		if (!result.success)
+			return failure("delivery_failed", crmFailed ? 500 : 502);
 		acknowledgment = result.data;
 	} catch {
-		return failure("delivery_failed", 502);
+		return failure("delivery_failed", crmFailed ? 500 : 502);
 	}
 
-	const crm = httpsUrl(process.env.CRM_WEBHOOK_URL);
-	if (crm) {
-		try {
-			after(async () => {
-				try {
-					const response = await fetch(crm, {
-						method: "POST",
-						headers: { "Content-Type": "application/json" },
-						body: JSON.stringify({ ...lead, emailId: acknowledgment.id }),
-						signal: AbortSignal.timeout(5000),
-						cache: "no-store",
-						redirect: "error",
-					});
-					if (!response.ok)
-						console.error("Optional contact CRM HTTP error", response.status);
-				} catch {
-					console.error("Optional contact CRM delivery failed");
-				}
-			});
-		} catch {
-			console.error("Optional contact CRM could not be scheduled");
-		}
-	} else if (process.env.CRM_WEBHOOK_URL) {
-		console.error(
-			"Optional contact CRM URL must use HTTPS without credentials",
-		);
-	}
+	recordSubmission(rawIdempotencyKey, lead.email, lead.phoneKey, {
+		id: acknowledgment.id,
+		crmSynced,
+	});
+
 	// Provider acceptance is not proof of inbox delivery.
 	return NextResponse.json(
-		{ success: true, id: acknowledgment.id },
+		{ success: true, id: acknowledgment.id, crmSynced },
 		{ headers: { "Cache-Control": "no-store" } },
 	);
 }

@@ -1,6 +1,7 @@
 "use client";
 
 import { consentStorageKey, updateConsent } from "@/lib/analytics";
+import { syncAttributionCookie } from "@/lib/attribution";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createContext, useContext } from "react";
@@ -50,6 +51,7 @@ export function CookieConsentProvider({
 				// The current visit still honours the selection when storage is blocked.
 			}
 			updateConsent(nextConsent === "accepted");
+			syncAttributionCookie(nextConsent === "accepted");
 			setConsent(nextConsent);
 			setPreferencesOpen(false);
 		},

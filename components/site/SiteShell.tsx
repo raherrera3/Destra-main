@@ -1,5 +1,7 @@
 "use client";
 import Particles from "@/components/Particles";
+import { captureAttribution } from "@/lib/attribution";
+import { useEffect } from "react";
 import BuilderCursors from "./BuilderCursors";
 import CookieConsentBanner from "./CookieConsent";
 import EnterpriseHome from "./EnterpriseHome";
@@ -13,6 +15,9 @@ function ShellContent({
 	children,
 }: { campaign?: ShellCampaign; children?: React.ReactNode }) {
 	const { copy } = useLocale();
+	useEffect(() => {
+		captureAttribution(campaign?.landingId);
+	}, [campaign?.landingId]);
 	return (
 		<>
 			<svg

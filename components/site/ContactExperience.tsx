@@ -1,5 +1,11 @@
 "use client";
-import { trackEvent, trackLead } from "@/lib/analytics";
+import {
+	trackEmailClick,
+	trackEvent,
+	trackFormStart,
+	trackLead,
+} from "@/lib/analytics";
+import { getAttribution } from "@/lib/attribution";
 import { zodResolver } from "@hookform/resolvers/zod";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { AlertCircle, ArrowUpRight, CheckCircle2, X } from "lucide-react";
@@ -41,6 +47,35 @@ declare global {
 }
 const siteKey = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY;
 
+function createIdempotencyKey(): string {
+	if (
+		typeof crypto !== "undefined" &&
+		typeof crypto.randomUUID === "function"
+	) {
+		return crypto.randomUUID();
+	}
+	return `idem-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+const TECHNICAL_FIELDS = new Set([
+	"website",
+	"startedAt",
+	"source",
+	"turnstileToken",
+	"landingId",
+	"landingUrl",
+	"utmSource",
+	"utmMedium",
+	"utmCampaign",
+	"utmTerm",
+	"utmContent",
+	"gclid",
+	"gbraid",
+	"wbraid",
+	"referrer",
+	"idempotencyKey",
+]);
+
 function Field({
 	id,
 	label,
@@ -78,16 +113,19 @@ function Field({
 }
 export default function ContactExperience({
 	campaign,
-}: { campaign?: CampaignFormCopy & { need: NeedValue } }) {
+}: { campaign?: CampaignFormCopy & { need: NeedValue; landingId?: string } }) {
 	const { copy, locale } = useLocale();
 	// En las landings: textos propios y la necesidad ya marcada.
 	const contact = { ...copy.contact, submit: copy.form.submit, ...campaign };
+	const landingId = campaign?.landingId ?? "home";
+	const formId = `contact-${landingId}`;
 	const initialNeed: NeedValue[] = campaign ? [campaign.need] : [];
 	const [drawerOpen, setDrawerOpen] = useState(false);
 	const [sent, setSent] = useState(false);
 	const [serverError, setServerError] = useState("");
 	const summary = useRef<HTMLDivElement>(null);
 	const section = useRef<HTMLElement>(null);
+	const submittingRef = useRef(false);
 	// Estado y no ref: el contenido del portal se monta un render después de
 	// abrir, y el efecto del teclado tiene que volver a ejecutarse entonces.
 	const [drawer, setDrawer] = useState<HTMLDivElement | null>(null);
@@ -123,8 +161,37 @@ export default function ContactExperience({
 			startedAt: startedAt.current,
 			source: "/",
 			turnstileToken: "",
+			landingId,
+			landingUrl: "",
+			utmSource: "",
+			utmMedium: "",
+			utmCampaign: "",
+			utmTerm: "",
+			utmContent: "",
+			gclid: "",
+			gbraid: "",
+			wbraid: "",
+			referrer: "",
+			idempotencyKey: "",
 		},
 	});
+	useEffect(() => {
+		const attribution = getAttribution(landingId);
+		setValue("landingId", attribution.landing_id || landingId);
+		setValue("landingUrl", attribution.landing_url);
+		setValue("utmSource", attribution.utm_source);
+		setValue("utmMedium", attribution.utm_medium);
+		setValue("utmCampaign", attribution.utm_campaign);
+		setValue("utmTerm", attribution.utm_term);
+		setValue("utmContent", attribution.utm_content);
+		setValue("gclid", attribution.gclid);
+		setValue("gbraid", attribution.gbraid);
+		setValue("wbraid", attribution.wbraid);
+		setValue("referrer", attribution.referrer);
+		if (!getValues("idempotencyKey")) {
+			setValue("idempotencyKey", createIdempotencyKey());
+		}
+	}, [getValues, landingId, setValue]);
 	useEffect(() => {
 		if (!section.current) return;
 		const sticky = document.querySelector<HTMLAnchorElement>(".mobile-cta");
@@ -249,23 +316,56 @@ export default function ContactExperience({
 		if (drawerOpen)
 			trackEvent("contact_form_open", {
 				form_location: window.location.pathname,
+				landing_id: landingId,
+				form_id: formId,
 			});
-	}, [drawerOpen]);
+	}, [drawerOpen, formId, landingId]);
+	const handleFormStart = () => {
+		trackFormStart({
+			form_id: formId,
+			landing_id: landingId,
+			form_location: window.location.pathname,
+			attribution: getAttribution(landingId),
+		});
+	};
 	const submit = async (values: ContactRequest) => {
+		if (submittingRef.current) return;
+		submittingRef.current = true;
 		setServerError("");
 		if (!siteKey) {
 			setServerError(copy.form.errors.not_configured);
+			submittingRef.current = false;
 			return;
 		}
 		if (!values.turnstileToken) {
 			setServerError(copy.form.errors.verification_failed);
+			submittingRef.current = false;
 			return;
 		}
 		try {
+			const attribution = getAttribution(landingId);
+			const idempotencyKey = values.idempotencyKey || createIdempotencyKey();
+			setValue("idempotencyKey", idempotencyKey);
+			const requestBody: ContactRequest = {
+				...values,
+				source: window.location.pathname,
+				landingId: attribution.landing_id || landingId,
+				landingUrl: attribution.landing_url || window.location.href,
+				utmSource: attribution.utm_source,
+				utmMedium: attribution.utm_medium,
+				utmCampaign: attribution.utm_campaign,
+				utmTerm: attribution.utm_term,
+				utmContent: attribution.utm_content,
+				gclid: attribution.gclid,
+				gbraid: attribution.gbraid,
+				wbraid: attribution.wbraid,
+				referrer: attribution.referrer,
+				idempotencyKey,
+			};
 			const response = await fetch("/api/contact", {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify({ ...values, source: window.location.pathname }),
+				body: JSON.stringify(requestBody),
 				signal: AbortSignal.timeout(30_000),
 				cache: "no-store",
 			});
@@ -287,8 +387,12 @@ export default function ContactExperience({
 			// Conversión para GA4 y Google Ads: solo cuando el servidor aceptó el lead.
 			trackLead({
 				form_location: window.location.pathname,
+				landing_id: requestBody.landingId || landingId,
+				form_id: formId,
+				crm_synced: Boolean(acknowledgment.data.crmSynced),
 				lead_need: values.need.join(","),
 				language: locale,
+				attribution,
 			});
 			startedAt.current = Date.now();
 			reset({
@@ -302,10 +406,23 @@ export default function ContactExperience({
 				startedAt: startedAt.current,
 				source: "/",
 				turnstileToken: "",
+				landingId: attribution.landing_id || landingId,
+				landingUrl: attribution.landing_url,
+				utmSource: attribution.utm_source,
+				utmMedium: attribution.utm_medium,
+				utmCampaign: attribution.utm_campaign,
+				utmTerm: attribution.utm_term,
+				utmContent: attribution.utm_content,
+				gclid: attribution.gclid,
+				gbraid: attribution.gbraid,
+				wbraid: attribution.wbraid,
+				referrer: attribution.referrer,
+				idempotencyKey: createIdempotencyKey(),
 			});
 		} catch {
 			setServerError(copy.form.errors.unexpected_failure);
 		} finally {
+			submittingRef.current = false;
 			setValue("turnstileToken", "");
 			if (widget.current !== null && window.turnstile)
 				window.turnstile.reset(widget.current);
@@ -315,8 +432,7 @@ export default function ContactExperience({
 	const describedBy = (name: keyof ContactRequest) =>
 		errors[name] ? `${name}-error` : undefined;
 	const entries = Object.entries(errors).filter(
-		([key]) =>
-			!["website", "startedAt", "source", "turnstileToken"].includes(key),
+		([key]) => !TECHNICAL_FIELDS.has(key),
 	);
 	const l = copy.form.labels;
 	return (
@@ -416,6 +532,8 @@ export default function ContactExperience({
 										];
 										controls[controls.indexOf(target) + 1]?.focus();
 									}}
+									onInput={handleFormStart}
+									onChange={handleFormStart}
 									onSubmit={handleSubmit(submit)}
 									aria-busy={isSubmitting}
 									noValidate
@@ -577,6 +695,18 @@ export default function ContactExperience({
 											type="hidden"
 											{...register("startedAt", { valueAsNumber: true })}
 										/>
+										<input type="hidden" {...register("landingId")} />
+										<input type="hidden" {...register("landingUrl")} />
+										<input type="hidden" {...register("utmSource")} />
+										<input type="hidden" {...register("utmMedium")} />
+										<input type="hidden" {...register("utmCampaign")} />
+										<input type="hidden" {...register("utmTerm")} />
+										<input type="hidden" {...register("utmContent")} />
+										<input type="hidden" {...register("gclid")} />
+										<input type="hidden" {...register("gbraid")} />
+										<input type="hidden" {...register("wbraid")} />
+										<input type="hidden" {...register("referrer")} />
+										<input type="hidden" {...register("idempotencyKey")} />
 										{siteKey && (
 											<>
 												<Script
@@ -592,7 +722,17 @@ export default function ContactExperience({
 												{verificationError && (
 													<p role="alert">
 														{copy.form.errors.verification_failed}{" "}
-														<a href="mailto:contacto@destra.es">
+														<a
+															href="mailto:contacto@destra.es"
+															onClick={() =>
+																trackEmailClick({
+																	link_location:
+																		"contact_form_verification_fallback",
+																	landing_id: landingId,
+																	email: "contacto@destra.es",
+																})
+															}
+														>
 															contacto@destra.es
 														</a>
 													</p>
@@ -611,7 +751,16 @@ export default function ContactExperience({
 												<AlertCircle aria-hidden />
 												<span>
 													{serverError} {copy.form.retry}{" "}
-													<a href="mailto:contacto@destra.es">
+													<a
+														href="mailto:contacto@destra.es"
+														onClick={() =>
+															trackEmailClick({
+																link_location: "contact_form_server_fallback",
+																landing_id: landingId,
+																email: "contacto@destra.es",
+															})
+														}
+													>
 														contacto@destra.es
 													</a>
 												</span>

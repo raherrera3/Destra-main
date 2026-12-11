@@ -67,6 +67,7 @@ function harness({
 				setTimeout,
 				clearTimeout,
 				Date,
+				crypto: globalThis.crypto,
 				process: { env: { ...env } },
 				console: { error: (...args) => logs.push(args) },
 				fetch: async (url, options) => {
@@ -186,7 +187,11 @@ test("awaits provider acknowledgment and sends all lead fields, source/date and 
 	const response = await sending;
 	assert.equal(response.status, 200);
 	assert.match(response.headers.get("cache-control"), /no-store/);
-	assert.deepEqual(await response.json(), { success: true, id });
+	assert.deepEqual(await response.json(), {
+		success: true,
+		id,
+		crmSynced: false,
+	});
 	const mail = h.calls.find(
 		(call) => call.url === "https://api.resend.com/emails",
 	);
@@ -336,40 +341,120 @@ test("body limit is 16KiB of actual streamed bytes even with a false Content-Len
 		"request_too_large",
 	);
 });
-test("optional CRM is scheduled after success only; failures never change the response", async () => {
+test("CRM runs controlled with retry and auth headers; CRM failure uses Resend backup or returns 500 if both fail", async () => {
 	const env = {
 		...configured,
 		CRM_WEBHOOK_URL: "https://crm.example.com/hook",
+		CRM_AUTH_HEADER: "X-API-Key",
+		CRM_AUTH_TOKEN: "secret-crm-token-never-logged",
+		CRM_TIMEOUT_MS: "2500",
 	};
-	const h = harness({
+
+	// 1) CRM succeeds after 1 retry on 503 -> crmSynced: true
+	let crmAttempts = 0;
+	const okHarness = harness({
+		env,
+		provider: (url) => {
+			if (String(url).includes("crm.example")) {
+				crmAttempts += 1;
+				return crmAttempts === 1 ? json({}, 503) : json({ ok: true }, 201);
+			}
+			return json({ id });
+		},
+	});
+	const okResponse = await okHarness.POST(
+		request({
+			...values(),
+			email: "  TEST.Destra.L1@Spreadit.es ",
+			phone: "+34   600 123 456",
+			source: "/es/diagnostico-gratuito",
+			landingId: "diagnostico-gratuito",
+			landingUrl:
+				"https://www.destra.es/es/diagnostico-gratuito?utm_source=google&utm_medium=cpc&utm_campaign=TEST_DESTRA_L1&gclid=TEST_GCLID_001",
+			utmSource: "google",
+			utmMedium: "cpc",
+			utmCampaign: "TEST_DESTRA_L1",
+			utmTerm: "test",
+			gclid: "TEST_GCLID_001",
+			idempotencyKey: "11111111-1111-4111-8111-111111111111",
+		}),
+	);
+	assert.equal(okResponse.status, 200);
+	assert.equal(crmAttempts, 2);
+	assert.equal(okHarness.jobs.length, 0);
+	assert.deepEqual(await okResponse.json(), {
+		success: true,
+		id,
+		crmSynced: true,
+	});
+	const crmCall = okHarness.calls.find((c) => c.url === env.CRM_WEBHOOK_URL);
+	assert.equal(crmCall.options.headers["X-API-Key"], env.CRM_AUTH_TOKEN);
+	assert.equal(
+		crmCall.options.headers["Idempotency-Key"],
+		"11111111-1111-4111-8111-111111111111",
+	);
+	const crmBody = JSON.parse(crmCall.options.body);
+	assert.equal(crmBody.email, "test.destra.l1@spreadit.es");
+	assert.equal(crmBody.phone, "+34 600 123 456");
+	assert.equal(crmBody.delegation, "Destra");
+	assert.equal(crmBody.source, "SEM");
+	assert.equal(crmBody.leadOrigin, "Google Ads");
+	assert.equal(crmBody.landingId, "diagnostico-gratuito");
+	assert.equal(crmBody.utmCampaign, "TEST_DESTRA_L1");
+	assert.equal(crmBody.gclid, "TEST_GCLID_001");
+	assert.equal(
+		crmBody.idempotencyKey,
+		"11111111-1111-4111-8111-111111111111",
+	);
+	assert.match(crmBody.inquiryText, /Forward Deployed Engineer/);
+	assert.ok(!crmCall.options.body.includes("test-only-token"));
+
+	// 2) CRM fails after retry, Resend succeeds -> 200 with crmSynced: false + [REVISAR CRM] + critical log without secrets
+	const crmDown = harness({
 		env,
 		provider: (url) =>
 			String(url).includes("crm.example")
 				? Promise.reject(new Error("CRM offline"))
 				: json({ id }),
 	});
-	const response = await h.POST(request());
-	assert.equal(response.status, 200);
-	assert.equal(h.jobs.length, 1);
-	assert.equal(h.calls.length, 2); // Verification + email; CRM has not run.
-	await h.jobs[0]();
-	assert.deepEqual(await response.json(), { success: true, id });
-	const crm = h.calls[2];
-	assert.equal(crm.url, env.CRM_WEBHOOK_URL);
-	assert.ok(crm.options.signal);
-	assert.ok(!crm.options.body.includes("test-only-token"));
-	const failure = harness({ env, provider: () => json({ success: false }) });
-	assert.equal((await failure.POST(request())).status, 502);
-	assert.equal(failure.jobs.length, 0);
+	const backupResponse = await crmDown.POST(request());
+	assert.equal(backupResponse.status, 200);
+	assert.deepEqual(await backupResponse.json(), {
+		success: true,
+		id,
+		crmSynced: false,
+	});
+	const backupMail = JSON.parse(
+		crmDown.calls.find((c) => c.url === "https://api.resend.com/emails").options
+			.body,
+	);
+	assert.match(backupMail.subject, /^\[REVISAR CRM\] /);
+	assert.match(backupMail.text, /AVISO CRÍTICO/);
+	const loggedText = JSON.stringify(crmDown.logs);
+	assert.match(loggedText, /crm_delivery_failed/);
+	assert.ok(!loggedText.includes(env.CRM_AUTH_TOKEN));
+
+	// 3) Both CRM and Resend fail -> 500
+	const bothFail = harness({
+		env,
+		provider: (url) =>
+			String(url).includes("crm.example")
+				? json({}, 500)
+				: json({ success: false }),
+	});
+	await expectError(await bothFail.POST(request()), 500, "delivery_failed");
+
+	// 4) Invalid CRM URL (non-HTTPS) is ignored safely
 	const invalid = harness({
 		env: { ...env, CRM_WEBHOOK_URL: "http://crm.example.com/hook" },
 	});
-	assert.equal((await invalid.POST(request())).status, 200);
-	assert.equal(invalid.jobs.length, 0);
-	assert.equal(
-		(await harness({ env, afterThrows: true }).POST(request())).status,
-		200,
-	);
+	const invalidRes = await invalid.POST(request());
+	assert.equal(invalidRes.status, 200);
+	assert.deepEqual(await invalidRes.json(), {
+		success: true,
+		id,
+		crmSynced: false,
+	});
 });
 test("client acknowledgment is typed, and multi-need/max-length validation stays localized", () => {
 	const { schema } = harness();
@@ -454,7 +539,7 @@ test("form associates every field error/hint, validates acknowledgments and expo
 	assert.match(source, /contactAcknowledgmentSchema\.safeParse/);
 	assert.match(source, /mailto:contacto@destra\.es/);
 	assert.match(source, /aria-busy=\{isSubmitting\}/);
-	assert.match(source, /<output aria-live="polite"/);
+	assert.match(source, /<output[^>]*aria-live="polite"/);
 	assert.match(source, /turnstile\.reset/);
 	assert.match(source, /new IntersectionObserver/);
 	assert.match(
@@ -527,4 +612,328 @@ test("homepage stays limited to the requested sections and footer contact detail
 		"Via Augusta 125, 2-2",
 	])
 		assert.match(footer, new RegExp(detail.replace("+", "\\+")));
+	assert.match(footer, /trackEmailClick/);
+	assert.match(footer, /trackPhoneClick/);
+});
+
+function loadClientModule(relPath, { windowObj = {}, env = {} } = {}) {
+	const file = path.join(root, relPath);
+	const modules = new Map();
+	function load(targetFile) {
+		if (modules.has(targetFile)) return modules.get(targetFile).exports;
+		const mod = { exports: {} };
+		modules.set(targetFile, mod);
+		const source = ts.transpileModule(fs.readFileSync(targetFile, "utf8"), {
+			compilerOptions: {
+				module: ts.ModuleKind.CommonJS,
+				target: ts.ScriptTarget.ES2022,
+			},
+		}).outputText;
+		vm.runInNewContext(
+			source,
+			{
+				module: mod,
+				exports: mod.exports,
+				URL,
+				URLSearchParams,
+				Date,
+				Set,
+				Map,
+				process: { env: { ...env } },
+				window: windowObj,
+				require(name) {
+					if (name.startsWith("@/"))
+						return load(`${path.join(root, name.slice(2))}.ts`);
+					if (name.startsWith("."))
+						return load(`${path.resolve(path.dirname(targetFile), name)}.ts`);
+					return require(name);
+				},
+			},
+			{ filename: targetFile },
+		);
+		return mod.exports;
+	}
+	return load(file);
+}
+
+function makeMemoryStorage(initial = {}) {
+	const map = new Map(Object.entries(initial));
+	return {
+		getItem: (k) => (map.has(k) ? map.get(k) : null),
+		setItem: (k, v) => map.set(k, String(v)),
+		removeItem: (k) => map.delete(k),
+	};
+}
+
+test("attribution captures UTMs+GCLID on landings, respects consent cookie, and never overwrites paid visits with direct reloads", () => {
+	const attrMod = loadClientModule("lib/attribution.ts");
+	const sessionStorage = makeMemoryStorage();
+	const localStorage = makeMemoryStorage({
+		"destra-cookie-consent-v2": "rejected",
+	});
+	let cookieJar = "";
+	const baseRuntime = (url, referrer = "https://www.google.com/") => ({
+		location: new URL(url),
+		referrer,
+		sessionStorage,
+		localStorage,
+		getCookie: () => cookieJar,
+		setCookie: (v) => {
+			cookieJar = v;
+		},
+		consentStorageKey: "destra-cookie-consent-v2",
+	});
+
+	// Visit 1: paid ad click on L1 without cookie consent -> stored in sessionStorage only, no cookie written
+	const first = attrMod.captureAttribution(
+		"diagnostico-gratuito",
+		baseRuntime(
+			"https://www.destra.es/es/diagnostico-gratuito?utm_source=google&utm_medium=cpc&utm_campaign=TEST_DESTRA_L1&utm_term=test&gclid=TEST_GCLID_001",
+		),
+	);
+	assert.equal(first.landing_id, "diagnostico-gratuito");
+	assert.equal(first.utm_source, "google");
+	assert.equal(first.utm_medium, "cpc");
+	assert.equal(first.utm_campaign, "TEST_DESTRA_L1");
+	assert.equal(first.utm_term, "test");
+	assert.equal(first.gclid, "TEST_GCLID_001");
+	assert.equal(cookieJar, "");
+
+	// User accepts cookies -> 30-day first-party cookie is written immediately
+	localStorage.setItem("destra-cookie-consent-v2", "accepted");
+	attrMod.syncAttributionCookie(
+		true,
+		baseRuntime("https://www.destra.es/es/diagnostico-gratuito"),
+	);
+	assert.match(cookieJar, /destra_attribution=/);
+	assert.match(cookieJar, /Max-Age=2592000/);
+
+	// Visit 2: direct reload / navigation without UTMs -> paid attribution MUST NOT be overwritten
+	const reloaded = attrMod.captureAttribution(
+		"partner-ia",
+		baseRuntime("https://www.destra.es/es/partner-ia", ""),
+	);
+	assert.equal(reloaded.utm_source, "google");
+	assert.equal(reloaded.utm_campaign, "TEST_DESTRA_L1");
+	assert.equal(reloaded.gclid, "TEST_GCLID_001");
+	assert.equal(reloaded.landing_id, "partner-ia");
+	assert.equal(
+		reloaded.landing_url,
+		"https://www.destra.es/es/diagnostico-gratuito?utm_source=google&utm_medium=cpc&utm_campaign=TEST_DESTRA_L1&utm_term=test&gclid=TEST_GCLID_001",
+	);
+
+	// Booking URL propagation
+	const bookingUrl = attrMod.appendAttributionToUrl(
+		"https://cal.com/destra/diagnostico",
+		reloaded,
+	);
+	assert.match(bookingUrl, /utm_source=google/);
+	assert.match(bookingUrl, /gclid=TEST_GCLID_001/);
+	assert.match(bookingUrl, /landing_id=partner-ia/);
+});
+
+test("analytics pushes plain dataLayer events once for form_start and prevents duplicate Google Ads conversion by default", () => {
+	const dataLayer = [];
+	const gtagCalls = [];
+	const sessionStorage = makeMemoryStorage();
+	const analytics = loadClientModule("lib/analytics.ts", {
+		windowObj: {
+			dataLayer,
+			sessionStorage,
+			gtag: (...args) => gtagCalls.push(args),
+		},
+		env: { NEXT_PUBLIC_GOOGLE_ADS_LEAD_LABEL: "TestLabel" },
+	});
+
+	assert.equal(
+		analytics.trackFormStart({
+			form_id: "contact-diagnostico-gratuito",
+			landing_id: "diagnostico-gratuito",
+			form_location: "/es/diagnostico-gratuito",
+			attribution: { utm_source: "google", gclid: "TEST_GCLID_001" },
+		}),
+		true,
+	);
+	// Second call in same session for same form is suppressed
+	assert.equal(
+		analytics.trackFormStart({
+			form_id: "contact-diagnostico-gratuito",
+			landing_id: "diagnostico-gratuito",
+			form_location: "/es/diagnostico-gratuito",
+		}),
+		false,
+	);
+	analytics.trackLead({
+		form_location: "/es/diagnostico-gratuito",
+		landing_id: "diagnostico-gratuito",
+		form_id: "contact-diagnostico-gratuito",
+		crm_synced: true,
+		lead_need: "unclear",
+		language: "es",
+		attribution: {
+			utm_source: "google",
+			utm_medium: "cpc",
+			utm_campaign: "TEST_DESTRA_L1",
+			gclid: "TEST_GCLID_001",
+		},
+	});
+	analytics.trackEmailClick({
+		link_location: "footer",
+		landing_id: "diagnostico-gratuito",
+	});
+	analytics.trackPhoneClick({
+		link_location: "footer",
+		landing_id: "diagnostico-gratuito",
+	});
+	analytics.trackWhatsappClick({
+		cta_location: "hero",
+		landing_id: "diagnostico-gratuito",
+	});
+	analytics.trackMeetingBooked({
+		booking_source: "cal.com",
+		landing_id: "diagnostico-gratuito",
+		confirmed: true,
+	});
+
+	assert.deepEqual(
+		dataLayer.map((e) => e.event),
+		[
+			"form_start",
+			"generate_lead",
+			"click_email",
+			"click_phone",
+			"click_whatsapp",
+			"book_meeting",
+		],
+	);
+	assert.equal(dataLayer[1].crm_synced, true);
+	assert.equal(dataLayer[1].landing_id, "diagnostico-gratuito");
+	// Direct Ads conversion is NOT fired by default (managed by GTM-PCFLL3MK)
+	assert.equal(gtagCalls.length, 0);
+});
+
+test("end-to-end TEST submissions across all 3 landings reach CRM+Resend and deduplicate immediate retries", async () => {
+	const env = {
+		...configured,
+		CRM_WEBHOOK_URL: "https://crm.spreadit.example/api/leads",
+		CRM_AUTH_HEADER: "Authorization",
+		CRM_AUTH_TOKEN: "Bearer test-crm-secret",
+	};
+	const h = harness({
+		env,
+		provider: (url) =>
+			String(url).includes("crm.spreadit.example")
+				? json({ status: "created" }, 201)
+				: json({ id }),
+	});
+
+	const landings = [
+		{
+			idx: 1,
+			slug: "diagnostico-gratuito",
+			need: ["unclear"],
+			email: "test.destra.l1@spreadit.es",
+			phone: "+34 600 000 001",
+		},
+		{
+			idx: 2,
+			slug: "partner-ia",
+			need: ["fde"],
+			email: "test.destra.l2@spreadit.es",
+			phone: "+34 600 000 002",
+		},
+		{
+			idx: 3,
+			slug: "plataformas-sistemas-a-medida",
+			need: ["solution"],
+			email: "test.destra.l3@spreadit.es",
+			phone: "+34 600 000 003",
+		},
+	];
+
+	for (const landing of landings) {
+		const res = await h.POST(
+			request({
+				...values(),
+				name: `TEST Destra L${landing.idx}`,
+				email: landing.email,
+				company: `TEST Company L${landing.idx}`,
+				phone: landing.phone,
+				need: landing.need,
+				source: `/es/${landing.slug}`,
+				landingId: landing.slug,
+				landingUrl: `https://www.destra.es/es/${landing.slug}?utm_source=google&utm_medium=cpc&utm_campaign=TEST_DESTRA_L${landing.idx}&utm_term=test&gclid=TEST_GCLID_00${landing.idx}`,
+				utmSource: "google",
+				utmMedium: "cpc",
+				utmCampaign: `TEST_DESTRA_L${landing.idx}`,
+				utmTerm: "test",
+				gclid: `TEST_GCLID_00${landing.idx}`,
+				idempotencyKey: `00000000-0000-4000-8000-00000000000${landing.idx}`,
+			}),
+		);
+		assert.equal(res.status, 200);
+		assert.deepEqual(await res.json(), {
+			success: true,
+			id,
+			crmSynced: true,
+		});
+	}
+
+	const crmCalls = h.calls.filter((c) => c.url === env.CRM_WEBHOOK_URL);
+	assert.equal(crmCalls.length, 3);
+	const l3CrmBody = JSON.parse(crmCalls[2].options.body);
+	assert.equal(l3CrmBody.landingId, "plataformas-sistemas-a-medida");
+	assert.equal(l3CrmBody.utmCampaign, "TEST_DESTRA_L3");
+	assert.equal(l3CrmBody.delegation, "Destra");
+	assert.equal(l3CrmBody.pagePath, "/es/plataformas-sistemas-a-medida");
+
+	// Cross-repo contract: verify every payload produced by Destra's buildCrmPayload passes leads-eres-v2-main's leadWebhookSchema
+	const crmValidationsPath = path.resolve(
+		root,
+		"../LEADS/leads-eres-v2-main/lib/validations.ts",
+	);
+	if (fs.existsSync(crmValidationsPath)) {
+		const crmValidations = loadClientModule(
+			path.relative(root, crmValidationsPath),
+		);
+		for (const call of crmCalls) {
+			const parsed = crmValidations.leadWebhookSchema.safeParse(
+				JSON.parse(call.options.body),
+			);
+			assert.equal(
+				parsed.success,
+				true,
+				parsed.success ? "" : JSON.stringify(parsed.error.issues),
+			);
+		}
+	}
+
+	// Immediate second submission for L1 (same email+phone normalized, even with different idempotencyKey) -> deduplicated, 0 new CRM/Resend calls
+	const dupRes = await h.POST(
+		request({
+			...values(),
+			name: "TEST Destra L1",
+			email: " TEST.DESTRA.L1@SPREADIT.ES ",
+			phone: "+34600000001",
+			need: ["unclear"],
+			source: "/es/diagnostico-gratuito",
+			landingId: "diagnostico-gratuito",
+			idempotencyKey: "99999999-9999-4999-8999-999999999999",
+		}),
+	);
+	assert.equal(dupRes.status, 200);
+	assert.deepEqual(await dupRes.json(), {
+		success: true,
+		id,
+		crmSynced: true,
+		deduplicated: true,
+	});
+	assert.equal(
+		h.calls.filter((c) => c.url === env.CRM_WEBHOOK_URL).length,
+		3,
+	);
+	assert.equal(
+		h.calls.filter((c) => c.url === "https://api.resend.com/emails").length,
+		3,
+	);
 });

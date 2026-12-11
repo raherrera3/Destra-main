@@ -21,6 +21,7 @@ export default function CampaignPage({
 			campaign={{
 				nav: common.nav.map(({ href, label }) => [href, label] as const),
 				cta: common.navCta,
+				landingId: slug,
 			}}
 		>
 			<div className="campaign">
@@ -32,7 +33,9 @@ export default function CampaignPage({
 						clients={siteCopy[lang].clients}
 					/>
 				))}
-				<ContactExperience campaign={{ ...common.form, need: campaign.need }} />
+				<ContactExperience
+					campaign={{ ...common.form, need: campaign.need, landingId: slug }}
+				/>
 			</div>
 		</SiteShell>
 	);
