@@ -240,7 +240,8 @@ export async function POST(request: Request) {
 				body: JSON.stringify({ secret, response: values.turnstileToken }),
 				signal: AbortSignal.timeout(10_000),
 				cache: "no-store",
-				redirect: "error",
+				// workerd no admite "error"; con "manual" un 3xx llega con ok=false.
+				redirect: "manual",
 			},
 		);
 		if (!response.ok) return failure("verification_unavailable", 502);
@@ -331,7 +332,8 @@ export async function POST(request: Request) {
 			}),
 			signal: AbortSignal.timeout(12_000),
 			cache: "no-store",
-			redirect: "error",
+			// workerd no admite "error"; con "manual" un 3xx llega con ok=false.
+			redirect: "manual",
 		});
 		if (!response.ok) {
 			console.error("Contact email provider HTTP error", response.status);

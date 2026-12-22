@@ -1,10 +1,11 @@
 import LegalPage, { legalMetadata } from "@/components/site/LegalPage";
 import type { Locale } from "@/components/site/siteCopy";
 
-type Params = Promise<{ lang: Locale }>;
+// Next tipa `lang` como string; `dynamicParams = false` (layout) limita a es/en.
+type Params = Promise<{ lang: string }>;
 
 export async function generateMetadata({ params }: { params: Params }) {
-	const { lang } = await params;
+	const lang = (await params).lang as Locale;
 	return legalMetadata(lang, "privacidad", {
 		es: {
 			title: "Política de privacidad y cookies | DESTRA",
@@ -24,7 +25,7 @@ export async function generateMetadata({ params }: { params: Params }) {
 }
 
 export default async function PrivacyPage({ params }: { params: Params }) {
-	const { lang } = await params;
+	const lang = (await params).lang as Locale;
 	return lang === "en" ? (
 		<LegalPage lang="en" title="Privacy Policy">
 			<section>

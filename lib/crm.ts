@@ -221,7 +221,8 @@ export async function sendToCrm(
 				body: JSON.stringify(payload),
 				signal: AbortSignal.timeout(timeoutMs),
 				cache: "no-store",
-				redirect: "error",
+				// workerd no admite "error"; con "manual" un 3xx llega con ok=false.
+				redirect: "manual",
 			});
 			if (response.ok) {
 				return { ok: true, status: response.status };
