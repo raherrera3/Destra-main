@@ -65,7 +65,7 @@ const meta: Record<
 	},
 };
 
-type Params = Promise<{ lang: Locale }>;
+type Params = Promise<{ lang: string }>;
 
 // Las rutas con punto y varios segmentos (/.git/config, /wp-content/x.php…,
 // típicas de bots) no pasan por el middleware y llegan aquí con un `lang`

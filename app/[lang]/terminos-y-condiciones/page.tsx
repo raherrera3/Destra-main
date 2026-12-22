@@ -1,10 +1,11 @@
 import LegalPage, { legalMetadata } from "@/components/site/LegalPage";
 import type { Locale } from "@/components/site/siteCopy";
 
-type Params = Promise<{ lang: Locale }>;
+// Next tipa `lang` como string; `dynamicParams = false` (layout) limita a es/en.
+type Params = Promise<{ lang: string }>;
 
 export async function generateMetadata({ params }: { params: Params }) {
-	const { lang } = await params;
+	const lang = (await params).lang as Locale;
 	return legalMetadata(lang, "terminos-y-condiciones", {
 		es: {
 			title: "Términos y condiciones de uso | DESTRA",
@@ -24,7 +25,7 @@ export async function generateMetadata({ params }: { params: Params }) {
 }
 
 export default async function TermsPage({ params }: { params: Params }) {
-	const { lang } = await params;
+	const lang = (await params).lang as Locale;
 	return lang === "en" ? (
 		<LegalPage lang="en" title="Terms and Conditions">
 			<section>

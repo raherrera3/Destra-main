@@ -1,0 +1,15 @@
+{
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	"name": "destra-web",
+	"account_id": "351748cb360d4ea409126c763d48e2b1",
+	"main": ".open-next/worker.js",
+	"compatibility_date": "2026-12-01",
+	"compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+	"assets": {
+		"directory": ".open-next/assets",
+		"binding": "ASSETS"
+	},
+	"workers_dev": false,
+	// Los avisos de leads que no llegan al CRM solo quedan en console.error.
+	"observability": { "enabled": true }
+}
